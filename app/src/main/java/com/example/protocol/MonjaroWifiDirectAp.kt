@@ -1,0 +1,155 @@
+package com.example.protocol
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.net.wifi.p2p.WifiP2pGroup
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
+import android.os.Looper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.net.NetworkInterface
+
+data class WifiDirectApInfo(
+    val active: Boolean = false,
+    val ssid: String = "",
+    val passphrase: String = "",
+    val bssid: String = "02:00:00:00:00:00",
+    val ipAddress: String = "192.168.49.1"
+)
+
+/**
+ * Turns the Geely Monjaro Android head unit into a native Wi-Fi Direct Group Owner AP
+ * so paired Android phones can auto-join and stream Wireless Android Auto directly
+ * to TCP port 5277 — with ZERO Developer Mode and ZERO Head Unit Server on the phone!
+ */
+class MonjaroWifiDirectAp(
+    private val context: Context,
+    private val onLog: (String) -> Unit
+) {
+    private val manager: WifiP2pManager? =
+        context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+    private var channel: WifiP2pManager.Channel? = null
+
+    private val _apInfo = MutableStateFlow(WifiDirectApInfo())
+    val apInfo: StateFlow<WifiDirectApInfo> = _apInfo.asStateFlow()
+
+    @SuppressLint("MissingPermission")
+    fun startGroup() {
+        val mgr = manager ?: run {
+            onLog("WIFI-AP: WifiP2pManager unavailable on this hardware")
+            return
+        }
+        val ch = channel ?: mgr.initialize(context, Looper.getMainLooper(), null).also {
+            channel = it
+        }
+        if (ch == null) {
+            onLog("WIFI-AP: Failed to initialize Wi-Fi P2P channel")
+            return
+        }
+
+        // Inspect existing group first, otherwise create a fresh autonomous Group Owner AP
+        try {
+            mgr.requestGroupInfo(ch) { existing ->
+                if (existing != null && existing.isGroupOwner && !existing.networkName.isNullOrBlank()) {
+                    publishGroup(existing)
+                } else {
+                    createFreshGroup(mgr, ch)
+                }
+            }
+        } catch (se: SecurityException) {
+            onLog("WIFI-AP: Missing Nearby Wi-Fi permission to start native Wireless AP")
+        } catch (e: Exception) {
+            onLog("WIFI-AP: Group query error (${e.message})")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createFreshGroup(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        try {
+            mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    onLog("WIFI-AP: Created native Wi-Fi Direct AP on Monjaro screen")
+                    fetchGroupDetails(mgr, ch)
+                }
+
+                override fun onFailure(reason: Int) {
+                    val reasonName = when (reason) {
+                        WifiP2pManager.P2P_UNSUPPORTED -> "P2P_UNSUPPORTED"
+                        WifiP2pManager.BUSY -> "BUSY"
+                        else -> "ERROR($reason)"
+                    }
+                    onLog("WIFI-AP: createGroup returned $reasonName — checking active group")
+                    fetchGroupDetails(mgr, ch)
+                }
+            })
+        } catch (se: SecurityException) {
+            onLog("WIFI-AP: Permission required to create Wi-Fi Direct AP")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fetchGroupDetails(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        runCatching {
+            mgr.requestGroupInfo(ch) { group ->
+                if (group != null && !group.networkName.isNullOrBlank()) {
+                    publishGroup(group)
+                }
+            }
+        }
+    }
+
+    private fun publishGroup(group: WifiP2pGroup) {
+        val ssid = group.networkName ?: return
+        val pass = group.passphrase ?: ""
+        val ownerMac = group.owner?.deviceAddress
+            ?.uppercase()
+            ?.takeIf { it.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$")) }
+            ?: resolveP2pInterfaceMac()
+        val ip = resolveP2pIpv4()
+
+        _apInfo.value = WifiDirectApInfo(
+            active = true,
+            ssid = ssid,
+            passphrase = pass,
+            bssid = ownerMac,
+            ipAddress = ip
+        )
+        onLog("WIFI-AP: Active AP '$ssid' @ $ip (BSSID $ownerMac)")
+    }
+
+    fun stopGroup() {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        runCatching {
+            mgr.removeGroup(ch, null)
+        }
+        _apInfo.value = WifiDirectApInfo(active = false)
+    }
+
+    private fun resolveP2pInterfaceMac(): String {
+        return runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val p2p = interfaces.firstOrNull { it.name.startsWith("p2p") && it.hardwareAddress != null }
+                ?: interfaces.firstOrNull { it.name.startsWith("wlan") && it.hardwareAddress != null }
+            val mac = p2p?.hardwareAddress
+            if (mac != null && mac.size == 6) {
+                mac.joinToString(":") { b -> "%02X".format(b) }
+            } else {
+                "02:1A:11:20:25:AA"
+            }
+        }.getOrDefault("02:1A:11:20:25:AA")
+    }
+
+    private fun resolveP2pIpv4(): String {
+        return runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val p2p = interfaces.firstOrNull { it.name.startsWith("p2p") && it.isUp }
+            p2p?.inetAddresses?.toList()
+                ?.firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }
+                ?.hostAddress
+                ?: "192.168.49.1"
+        }.getOrDefault("192.168.49.1")
+    }
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">أوتو لينك</string>
+    <string name="service_notification_channel_name">Monjaro Link Receiver</string>
+    <string name="service_notification_title">Monjaro Link Active</string>
+    <string name="service_notification_body">Listening for Android Auto via USB and Wi-Fi</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "أوتو لينك",
+  "description": "Android Auto head unit receiver for Geely Monjaro 2025 with USB AOA, wireless Wi-Fi/BT, and car Bluetooth audio routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
