@@ -79,12 +79,20 @@ class AapSessionEngine(
 
     private var sessionJob: Job? = null
     private var pingJob: Job? = null
+    private var handshakeTimeoutJob: Job? = null
 
     fun attachSurface(surface: Surface?) {
         videoDecoder.attachSurface(surface)
     }
 
     fun start() {
+        handshakeTimeoutJob = scope.launch(Dispatchers.IO) {
+            delay(12_000L)
+            if (active.get() && !tlsEngine.isHandshakeComplete) {
+                onLog("AAP", LogSeverity.WARN, "Handshake timed out after 12s — resetting listener")
+                transport.close()
+            }
+        }
         sessionJob = scope.launch(Dispatchers.IO) {
             try {
                 runSessionLoop()
@@ -152,6 +160,7 @@ class AapSessionEngine(
         if (!tlsEngine.isHandshakeComplete) {
             throw IllegalStateException("TLS handshake did not complete")
         }
+        handshakeTimeoutJob?.cancel()
         sendRawFrame(AapChannels.CONTROL, AapMessageCodec.buildAuthComplete(true), encrypted = false)
         onLog("TLS", LogSeverity.SUCCESS, "TLS channel secured — AUTH_COMPLETE sent")
 
@@ -198,11 +207,11 @@ class AapSessionEngine(
             AapControlMsg.SERVICE_DISCOVERY_REQUEST -> {
                 onLog("AAP", LogSeverity.INFO, "Received SERVICE_DISCOVERY_REQUEST — advertising Geely Monjaro 2025")
                 val response = AapMessageCodec.buildServiceDiscoveryResponse(config)
-                sendEncryptedFrame(AapChannels.CONTROL, response, isControl = true)
+                sendEncryptedFrame(AapChannels.CONTROL, response, isControl = false)
             }
             AapControlMsg.PING_REQUEST -> {
                 val ts = AapMessageCodec.parseFirstVarint(body, 1) ?: System.currentTimeMillis()
-                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildPingResponse(ts), isControl = true)
+                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildPingResponse(ts), isControl = false)
             }
             AapControlMsg.PING_RESPONSE -> {
                 if (lastPingSentMs > 0L) {
@@ -212,15 +221,14 @@ class AapSessionEngine(
                 }
             }
             AapControlMsg.AUDIO_FOCUS_REQUEST -> {
-                // Grant focus smoothly; in CAR_BLUETOOTH mode phone plays over Monjaro Bluetooth cleanly
-                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildAudioFocusNotification(1), isControl = true)
+                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildAudioFocusNotification(1), isControl = false)
             }
             AapControlMsg.NAV_FOCUS_REQUEST -> {
-                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildNavFocusResponse(2), isControl = true)
+                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildNavFocusResponse(2), isControl = false)
             }
             AapControlMsg.BYEBYE_REQUEST -> {
                 onLog("AAP", LogSeverity.INFO, "Phone sent BYEBYE_REQUEST")
-                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildByeByeResponse(), isControl = true)
+                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildByeByeResponse(), isControl = false)
                 active.set(false)
             }
         }
@@ -394,7 +402,7 @@ class AapSessionEngine(
         scope.launch(Dispatchers.IO) {
             if (tlsEngine.isHandshakeComplete) {
                 runCatching {
-                    sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildByeByeRequest(), isControl = true)
+                    sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildByeByeRequest(), isControl = false)
                 }
             }
             cleanup()
@@ -407,16 +415,17 @@ class AapSessionEngine(
             while (isActive && active.get()) {
                 delay(5000L)
                 lastPingSentMs = System.currentTimeMillis()
-                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildPingRequest(lastPingSentMs), isControl = true)
+                sendEncryptedFrame(AapChannels.CONTROL, AapMessageCodec.buildPingRequest(lastPingSentMs), isControl = false)
             }
         }
     }
 
     private fun sendRawFrame(channelId: Int, payload: ByteArray, encrypted: Boolean) {
+        // Channel 0 VERSION_REQUEST / SSL_HANDSHAKE / AUTH_COMPLETE MUST use flags=0x03 (SPECIFIC, not 0x07)
         val frames = framer.encode(
             channelId = channelId,
             payload = payload,
-            isControl = channelId == AapChannels.CONTROL,
+            isControl = false,
             encryptFn = if (encrypted) tlsEngine::encrypt else null
         )
         frames.forEach { transport.writeBytes(it) }
@@ -434,6 +443,7 @@ class AapSessionEngine(
 
     private fun cleanup() {
         active.set(false)
+        handshakeTimeoutJob?.cancel()
         pingJob?.cancel()
         videoDecoder.release()
         audioRouter.release()

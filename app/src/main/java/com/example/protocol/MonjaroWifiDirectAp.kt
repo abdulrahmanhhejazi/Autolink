@@ -4,18 +4,19 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pManager
-import android.os.Build
 import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.net.Inet4Address
 import java.net.NetworkInterface
 
 data class WifiDirectApInfo(
     val active: Boolean = false,
     val ssid: String = "",
     val passphrase: String = "",
-    val bssid: String = "02:00:00:00:00:00",
+    val bssid: String = "", // Empty when redacted by Android (never send fake 02:00:00:00:00:00)
     val ipAddress: String = "192.168.49.1"
 )
 
@@ -49,7 +50,6 @@ class MonjaroWifiDirectAp(
             return
         }
 
-        // Inspect existing group first, otherwise create a fresh autonomous Group Owner AP
         try {
             mgr.requestGroupInfo(ch) { existing ->
                 if (existing != null && existing.isGroupOwner && !existing.networkName.isNullOrBlank()) {
@@ -71,7 +71,8 @@ class MonjaroWifiDirectAp(
             mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     onLog("WIFI-AP: Created native Wi-Fi Direct AP on Monjaro screen")
-                    fetchGroupDetails(mgr, ch)
+                    // Query immediately and retry briefly if interface IP/SSID is still coming up
+                    fetchGroupDetails(mgr, ch, retriesLeft = 4)
                 }
 
                 override fun onFailure(reason: Int) {
@@ -81,7 +82,7 @@ class MonjaroWifiDirectAp(
                         else -> "ERROR($reason)"
                     }
                     onLog("WIFI-AP: createGroup returned $reasonName — checking active group")
-                    fetchGroupDetails(mgr, ch)
+                    fetchGroupDetails(mgr, ch, retriesLeft = 3)
                 }
             })
         } catch (se: SecurityException) {
@@ -90,11 +91,16 @@ class MonjaroWifiDirectAp(
     }
 
     @SuppressLint("MissingPermission")
-    private fun fetchGroupDetails(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+    private fun fetchGroupDetails(mgr: WifiP2pManager, ch: WifiP2pManager.Channel, retriesLeft: Int) {
         runCatching {
             mgr.requestGroupInfo(ch) { group ->
                 if (group != null && !group.networkName.isNullOrBlank()) {
                     publishGroup(group)
+                } else if (retriesLeft > 0) {
+                    android.os.Handler(Looper.getMainLooper()).postDelayed(
+                        { fetchGroupDetails(mgr, ch, retriesLeft - 1) },
+                        600L
+                    )
                 }
             }
         }
@@ -105,8 +111,8 @@ class MonjaroWifiDirectAp(
         val pass = group.passphrase ?: ""
         val ownerMac = group.owner?.deviceAddress
             ?.uppercase()
-            ?.takeIf { it.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$")) }
-            ?: resolveP2pInterfaceMac()
+            ?.takeIf { isRealMacAddress(it) }
+            ?: resolveRealP2pMac()
         val ip = resolveP2pIpv4()
 
         _apInfo.value = WifiDirectApInfo(
@@ -116,7 +122,8 @@ class MonjaroWifiDirectAp(
             bssid = ownerMac,
             ipAddress = ip
         )
-        onLog("WIFI-AP: Active AP '$ssid' @ $ip (BSSID $ownerMac)")
+        val macNote = if (ownerMac.isNotBlank()) "BSSID=$ownerMac" else "BSSID=auto"
+        onLog("WIFI-AP: Active AP '$ssid' @ $ip ($macNote)")
     }
 
     fun stopGroup() {
@@ -128,18 +135,38 @@ class MonjaroWifiDirectAp(
         _apInfo.value = WifiDirectApInfo(active = false)
     }
 
-    private fun resolveP2pInterfaceMac(): String {
-        return runCatching {
+    private fun isRealMacAddress(mac: String): Boolean {
+        val upper = mac.trim().uppercase()
+        if (!upper.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$"))) return false
+        if (upper == "02:00:00:00:00:00" || upper == "00:00:00:00:00:00" || upper == "FF:FF:FF:FF:FF:FF") {
+            return false
+        }
+        return true
+    }
+
+    private fun resolveRealP2pMac(): String {
+        // 1. Try NetworkInterface hardwareAddress for p2p* interface
+        runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             val p2p = interfaces.firstOrNull { it.name.startsWith("p2p") && it.hardwareAddress != null }
-                ?: interfaces.firstOrNull { it.name.startsWith("wlan") && it.hardwareAddress != null }
-            val mac = p2p?.hardwareAddress
-            if (mac != null && mac.size == 6) {
-                mac.joinToString(":") { b -> "%02X".format(b) }
-            } else {
-                "02:1A:11:20:25:AA"
+            val macBytes = p2p?.hardwareAddress
+            if (macBytes != null && macBytes.size == 6) {
+                val formatted = macBytes.joinToString(":") { b -> "%02X".format(b) }
+                if (isRealMacAddress(formatted)) return formatted
             }
-        }.getOrDefault("02:1A:11:20:25:AA")
+        }
+        // 2. Try /sys/class/net/p2p*/address (often readable on Android head units)
+        runCatching {
+            val netDir = File("/sys/class/net")
+            val p2pDir = netDir.listFiles()?.firstOrNull { it.name.startsWith("p2p") }
+            val addrFile = p2pDir?.let { File(it, "address") }
+            if (addrFile != null && addrFile.canRead()) {
+                val raw = addrFile.readText().trim().uppercase()
+                if (isRealMacAddress(raw)) return raw
+            }
+        }
+        // Return empty so WifiInfoResponse omits BSSID rather than sending Android's fake 02:00:00:00:00:00
+        return ""
     }
 
     private fun resolveP2pIpv4(): String {
@@ -147,7 +174,7 @@ class MonjaroWifiDirectAp(
             val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             val p2p = interfaces.firstOrNull { it.name.startsWith("p2p") && it.isUp }
             p2p?.inetAddresses?.toList()
-                ?.firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }
+                ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
                 ?.hostAddress
                 ?: "192.168.49.1"
         }.getOrDefault("192.168.49.1")

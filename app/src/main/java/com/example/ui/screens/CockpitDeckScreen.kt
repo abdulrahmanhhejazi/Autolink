@@ -496,7 +496,7 @@ private fun WirelessReceiverCard(
                 icon = Icons.Filled.Router,
                 label = strings.wifiNativeApLabel,
                 value = if (wifiDirectApInfo.active) {
-                    "${wifiDirectApInfo.ssid} (${wifiDirectApInfo.ipAddress}:${config.tcpPort})"
+                    wifiDirectApInfo.ssid
                 } else {
                     "${hardwareStatus.localIpAddress}:${config.tcpPort}"
                 },
@@ -506,9 +506,17 @@ private fun WirelessReceiverCard(
             val btActive = (connectionState as? ConnectionState.Listening)?.btTriggerRunning == true
             TelemetryChip(
                 icon = Icons.Outlined.Speed,
-                label = if (btActive) strings.btTriggerActive else strings.btTriggerInactive,
-                value = "${config.resolutionPreset.width}×${config.resolutionPreset.height} @${config.fps}",
-                accentColor = if (btActive) StatusConnected else TextSecondary,
+                label = if (wifiDirectApInfo.active && wifiDirectApInfo.passphrase.isNotBlank()) {
+                    if (config.language == AppLanguage.AR) "الرقم السري للشبكة" else "AP Password"
+                } else {
+                    if (btActive) strings.btTriggerActive else strings.btTriggerInactive
+                },
+                value = if (wifiDirectApInfo.active && wifiDirectApInfo.passphrase.isNotBlank()) {
+                    wifiDirectApInfo.passphrase
+                } else {
+                    "${config.resolutionPreset.width}×${config.resolutionPreset.height} @${config.fps}"
+                },
+                accentColor = if (wifiDirectApInfo.active) AuroraTeal else if (btActive) StatusConnected else TextSecondary,
                 modifier = Modifier.weight(1f)
             )
         }

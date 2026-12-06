@@ -523,7 +523,10 @@ object AapMessageCodec {
         val body = ProtoWriter().apply {
             writeString(1, ssid)
             writeString(2, passphrase)
-            writeString(3, bssid.uppercase())
+            val cleanBssid = bssid.trim().uppercase()
+            if (cleanBssid.isNotBlank() && cleanBssid != "02:00:00:00:00:00" && cleanBssid != "00:00:00:00:00:00") {
+                writeString(3, cleanBssid)
+            }
             writeUInt32(4, securityMode)
             writeUInt32(5, accessPointType)
         }.toByteArray()

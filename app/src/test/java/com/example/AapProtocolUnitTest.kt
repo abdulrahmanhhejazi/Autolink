@@ -73,5 +73,48 @@ class AapProtocolUnitTest {
         val msgId = ((packet[2].toInt() and 0xFF) shl 8) or (packet[3].toInt() and 0xFF)
         assertEquals(AapMessageCodec.WppMsg.WIFI_INFO_RESPONSE, msgId)
         assertEquals(packet.size - 4, payloadLen)
+        assertTrue(
+            "Valid MAC BSSID should be encoded in uppercase",
+            String(packet, 4, payloadLen, Charsets.UTF_8).contains("AA:BB:CC:DD:EE:FF")
+        )
+    }
+
+    @Test
+    fun wppWirelessHandshake_omitsRedactedPlaceholderBssid() {
+        val packetWithRedacted = AapMessageCodec.buildWirelessWifiInfoResponse(
+            ssid = "DIRECT-AA-Monjaro",
+            passphrase = "monjaro2025key",
+            bssid = "02:00:00:00:00:00"
+        )
+        val packetWithEmpty = AapMessageCodec.buildWirelessWifiInfoResponse(
+            ssid = "DIRECT-AA-Monjaro",
+            passphrase = "monjaro2025key",
+            bssid = ""
+        )
+        assertArrayEquals(
+            "Redacted placeholder BSSID must be omitted identically to empty BSSID",
+            packetWithEmpty,
+            packetWithRedacted
+        )
+    }
+
+    @Test
+    fun aapFramer_channelZeroVersionRequestUsesSpecificFlags0x03() {
+        val framer = AapFramer()
+        val frames = framer.encode(
+            channelId = AapChannels.CONTROL,
+            payload = AapMessageCodec.buildVersionRequest(1, 6),
+            isControl = false
+        )
+        assertEquals(1, frames.size)
+        val expected = byteArrayOf(
+            0x00, // channel 0
+            0x03, // FIRST | LAST (not CONTROL 0x04)
+            0x00, 0x06, // payload length = 6
+            0x00, 0x01, // VERSION_REQUEST
+            0x00, 0x01, // major = 1
+            0x00, 0x06  // minor = 6
+        )
+        assertArrayEquals(expected, frames.first())
     }
 }

@@ -184,11 +184,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 tcpPort = cfg.tcpPort
             )
             if (btStarted) {
-                btTrigger.triggerPairedPhones(
-                    apInfoProvider = { wifiDirectAp.apInfo.value },
-                    fallbackIpProvider = { probe.collectSnapshot().localIpAddress },
-                    tcpPort = cfg.tcpPort
-                )
+                triggerBtOnceApReady(cfg.tcpPort)
             }
         }
 
@@ -215,6 +211,24 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun triggerBtOnceApReady(port: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            // Wait up to 4.5s for Monjaro Wi-Fi Direct AP SSID & passphrase to become available
+            var checks = 0
+            while (checks < 15 && (!wifiDirectAp.apInfo.value.active || wifiDirectAp.apInfo.value.ssid.isBlank())) {
+                delay(300L)
+                checks++
+            }
+            if (activeSession == null) {
+                btTrigger.triggerPairedPhones(
+                    apInfoProvider = { wifiDirectAp.apInfo.value },
+                    fallbackIpProvider = { probe.collectSnapshot().localIpAddress },
+                    tcpPort = port
+                )
+            }
+        }
+    }
+
     fun triggerNativeWirelessHandshake() {
         val cfg = config.value
         wifiDirectAp.startGroup()
@@ -224,11 +238,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
             fallbackIpProvider = { probe.collectSnapshot().localIpAddress },
             tcpPort = cfg.tcpPort
         )
-        btTrigger.triggerPairedPhones(
-            apInfoProvider = { wifiDirectAp.apInfo.value },
-            fallbackIpProvider = { probe.collectSnapshot().localIpAddress },
-            tcpPort = cfg.tcpPort
-        )
+        triggerBtOnceApReady(cfg.tcpPort)
     }
 
     fun stopReceiverListeners() {
@@ -376,9 +386,16 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
+        val phoneDevices = devices.filter { UsbAoaHelper.isLikelyAndroidPhone(it) }
+        if (phoneDevices.isEmpty()) {
+            if (!silentIfEmpty) {
+                appendLog("USB", LogSeverity.WARN, "No Android phone detected on front data USB port (${devices.size} internal/other USB devices ignored)")
+            }
+            return
+        }
         // Prefer already-switched AOA device first
-        val aoaDevice = devices.firstOrNull { UsbAoaHelper.isAoaDevice(it) }
-        val target = aoaDevice ?: devices.first()
+        val aoaDevice = phoneDevices.firstOrNull { UsbAoaHelper.isAoaDevice(it) }
+        val target = aoaDevice ?: phoneDevices.first()
         requestUsbDeviceConnection(target)
     }
 

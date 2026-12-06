@@ -121,6 +121,36 @@ object UsbAoaHelper {
     fun isAoaDevice(device: UsbDevice): Boolean =
         device.vendorId == GOOGLE_VID && device.productId in AOA_PIDS
 
+    private val KNOWN_PHONE_VIDS = setOf(
+        0x18D1, // Google / Pixel / AOA
+        0x04E8, // Samsung
+        0x2717, // Xiaomi
+        0x2A70, // OnePlus
+        0x12D1, // Huawei / Honor
+        0x22B8, // Motorola
+        0x22D9, // Oppo / Realme
+        0x2D95, // Vivo
+        0x0FCE, // Sony
+        0x05C6, // Qualcomm / Nothing
+        0x19D2, // ZTE
+        0x0B05  // Asus
+    )
+
+    fun isLikelyAndroidPhone(device: UsbDevice): Boolean {
+        if (isAoaDevice(device)) return true
+        // Skip internal car USB hubs, HID, audio, video, and wireless dongles
+        if (device.deviceClass in setOf(
+                UsbConstants.USB_CLASS_HUB,
+                UsbConstants.USB_CLASS_HID,
+                UsbConstants.USB_CLASS_AUDIO,
+                UsbConstants.USB_CLASS_VIDEO,
+                UsbConstants.USB_CLASS_WIRELESS_CONTROLLER,
+                UsbConstants.USB_CLASS_MASS_STORAGE
+            )
+        ) return false
+        return device.vendorId in KNOWN_PHONE_VIDS
+    }
+
     /**
      * Initiates AOA 2.0 mode switch on a standard Android phone connected via USB.
      * Returns true if the device accepted the switch command (it will re-enumerate as an AOA device).
@@ -385,19 +415,29 @@ class BluetoothWirelessTrigger(
     ) {
         try {
             val remoteName = runCatching { socket.remoteDevice?.name }.getOrNull() ?: "Android Phone"
-            val ap = apInfoProvider()
-            val targetIp = if (ap.active) ap.ipAddress else fallbackIpProvider()
+
+            // Wait up to 4 seconds for Monjaro Wi-Fi Direct AP to finish starting before sending WifiStartRequest
+            var ap = apInfoProvider()
+            var waitCount = 0
+            while ((!ap.active || ap.ssid.isBlank()) && waitCount < 16) {
+                Thread.sleep(250L)
+                ap = apInfoProvider()
+                waitCount++
+            }
+
+            val targetIp = if (ap.active && ap.ipAddress.isNotBlank()) ap.ipAddress else fallbackIpProvider()
             val out = socket.outputStream
             val input = socket.inputStream
 
-            onLog("BT: Starting 5-stage native WPP handshake with $remoteName -> $targetIp:$tcpPort")
+            onLog("BT: Starting WPP handshake with $remoteName -> $targetIp:$tcpPort (AP=${ap.ssid.ifBlank { "fallback" }})")
             out.write(AapMessageCodec.buildWirelessWifiStartRequest(targetIp, tcpPort))
             out.flush()
 
-            // Process up to 8 WPP messages (WifiStartResponse, WifiVersionRequest, WifiInfoRequest, WifiConnectStatus)
+            // Process incoming WPP messages and keep RFCOMM open while phone joins Wi-Fi Direct
             val header = ByteArray(4)
             var rounds = 0
-            while (rounds < 8) {
+            var sentWifiInfo = false
+            while (rounds < 12) {
                 rounds++
                 if (!readFully(input, header)) break
                 val payloadLen = ((header[0].toInt() and 0xFF) shl 8) or (header[1].toInt() and 0xFF)
@@ -426,18 +466,36 @@ class BluetoothWirelessTrigger(
                             )
                             out.write(resp)
                             out.flush()
-                            onLog("BT: Sent Wi-Fi Direct credentials ('${latestAp.ssid}') to $remoteName")
+                            sentWifiInfo = true
+                            onLog("BT: Sent Wi-Fi Direct credentials ('${latestAp.ssid}', bssid=${latestAp.bssid.ifBlank { "omitted" }}) to $remoteName")
                         } else {
-                            onLog("BT: Phone requested Wi-Fi AP credentials, but Monjaro Wi-Fi Direct AP is not active yet")
+                            onLog("BT: Phone asked for Wi-Fi credentials, but Monjaro Wi-Fi Direct AP is not ready")
                         }
                     }
                     AapMessageCodec.WppMsg.WIFI_CONNECT_STATUS -> {
                         val status = AapMessageCodec.parseFirstVarint(payload, 1) ?: 0L
-                        onLog("BT: Phone WifiConnectStatus=$status — awaiting incoming TCP :$tcpPort stream!")
+                        onLog("BT: Phone WifiConnectStatus=$status — awaiting TCP :$tcpPort connection!")
+                        // Give phone a brief window to connect TCP before releasing RFCOMM
+                        Thread.sleep(2500L)
                         break
                     }
                     else -> {
                         onLog("BT: Received WPP msgId=$msgId (${payload.size}B)")
+                        // Some AA versions send an extra info/security request id; reply with Wi-Fi creds if not yet sent
+                        if (!sentWifiInfo) {
+                            val latestAp = apInfoProvider()
+                            if (latestAp.active && latestAp.ssid.isNotBlank()) {
+                                val resp = AapMessageCodec.buildWirelessWifiInfoResponse(
+                                    ssid = latestAp.ssid,
+                                    passphrase = latestAp.passphrase,
+                                    bssid = latestAp.bssid
+                                )
+                                out.write(resp)
+                                out.flush()
+                                sentWifiInfo = true
+                                onLog("BT: Proactively sent Wi-Fi Direct credentials ('${latestAp.ssid}') on msgId=$msgId")
+                            }
+                        }
                     }
                 }
             }
